@@ -24,6 +24,12 @@ one at a time on top of it.
 | `Calypso.StartDailyLoop` | `Func<bool>`         | false = busy / not logged in                    |
 | `Calypso.RunTask`        | `Func<string, bool>` | run one task by id                              |
 | `Calypso.Stop`           | `Action`             | stop whatever is running                        |
+| `Calypso.RequestStopAfterRun` | `Func<bool>`    | finish the task in progress, then stop; false = idle |
+
+`Calypso.RequestStopAfterRun` lets the task in progress finish and starts nothing after it. Gathering (the island-XP
+grind, gather goals, and the gathering inside the tutorial and development tasks) stops after the node it is on, never
+in the middle of a sale; everything else runs to its end. `Calypso.IsBusy` turns false once it has stopped, and the
+next start runs as usual.
 
 Fleet status and start/stop travel over the Daedalus LAN relay (`calypso.status`, `calypso.control`). Without
 Daedalus, every box simply runs on its own.

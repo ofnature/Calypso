@@ -188,6 +188,93 @@ public class TaskRunnerTests
     }
 
     [Fact]
+    public void StopAfterRunIsRefusedWhenIdleAndLeavesNothingBehind()
+    {
+        var a = new FakeTask("a") { StepsToFinish = 3 };
+        var b = new FakeTask("b");
+        var runner = new TaskRunner(new IIslandTask[] { a, b });
+
+        Assert.False(runner.RequestStopAfterRun());
+        Assert.False(runner.StopRequested);
+
+        // No stale flag: the next start runs the whole loop.
+        runner.StartLoop(_ => true);
+        Tick(runner, 10);
+        Assert.Equal(new[] { "a", "b" }, runner.History.Reverse().Select(r => r.TaskId));
+    }
+
+    [Fact]
+    public void StopAfterRunFinishesTheTaskInProgressThenStartsNothing()
+    {
+        var a = new FakeTask("a") { StepsToFinish = 5, BecomesDoneOnSuccess = true };
+        var b = new FakeTask("b");
+        var runner = new TaskRunner(new IIslandTask[] { a, b });
+
+        runner.StartLoop(_ => true);
+        Tick(runner, 2);
+        Assert.True(runner.RequestStopAfterRun());
+        Assert.True(runner.RequestStopAfterRun()); // asking again is not a toggle
+        Assert.True(runner.IsBusy);
+
+        Tick(runner, 3);
+        Assert.Equal(1, a.Begins);
+        Assert.True(_ledger.IsCompleted("a"));
+        Assert.Equal(0, a.Aborts);
+
+        Tick(runner, 1);
+        Assert.False(runner.IsBusy);
+        Assert.False(runner.StopRequested);
+        Assert.Equal(0, b.Begins);
+
+        // A fresh start runs normally.
+        runner.StartLoop(_ => true);
+        Tick(runner, 3);
+        Assert.Equal(1, b.Begins);
+    }
+
+    [Fact]
+    public void StopAfterRunCutsALongTaskShortOnlyWhereItSaysItCan()
+    {
+        var a = new FakeTask("a") { StepsToFinish = 1000 };
+        var runner = new TaskRunner(new IIslandTask[] { a });
+
+        runner.StartLoop(_ => true);
+        Tick(runner, 2);
+        runner.RequestStopAfterRun();
+        Tick(runner, 5);
+        Assert.True(runner.IsBusy); // mid-node: keep going
+
+        // At a safe point, but held by a blocker (combat): wait.
+        a.CanStop = true;
+        runner.Tick(Ctx(), "In combat", Frame);
+        Assert.True(runner.IsBusy);
+
+        Tick(runner, 1);
+        Assert.False(runner.IsBusy);
+        Assert.Equal(1, a.Aborts);
+        Assert.Equal(0, _ledger.Failures("a"));
+        Assert.False(_ledger.IsCompleted("a"));
+        Assert.Contains("as requested", runner.LastResult);
+    }
+
+    [Fact]
+    public void StopAfterRunBetweenTasksStopsEvenWhileABlockerHolds()
+    {
+        var a = new FakeTask("a");
+        var b = new FakeTask("b");
+        var runner = new TaskRunner(new IIslandTask[] { a, b });
+
+        runner.StartLoop(_ => true);
+        Tick(runner, 1); // a done, nothing picked yet
+        Assert.Null(runner.Current);
+
+        runner.RequestStopAfterRun();
+        runner.Tick(Ctx(), "Zoning", Frame);
+        Assert.False(runner.IsBusy);
+        Assert.Equal(0, b.Begins);
+    }
+
+    [Fact]
     public void DuplicateIdsAreRejected()
     {
         Assert.Throws<ArgumentException>(() => new TaskRunner(new IIslandTask[] { new FakeTask("x"), new FakeTask("x") }));
@@ -215,6 +302,8 @@ public class TaskRunnerTests
         public bool BecomesDoneOnSuccess { get; init; }
         public bool FailEveryRun { get; init; }
         public bool ThrowOnStep { get; init; }
+        public bool CanStop { get; set; }
+        public bool CanStopHere => CanStop;
 
         public int Begins { get; private set; }
         public int Steps { get; private set; }

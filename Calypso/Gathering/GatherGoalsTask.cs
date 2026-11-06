@@ -142,6 +142,9 @@ public sealed class GatherFillTask : IIslandTask
         _export.Abort();
     }
 
+    /// <summary>After a node, never mid-sale: the grind runs for hours, so a stop-after-run ends it node by node.</summary>
+    public bool CanStopHere => !_exporting && _run.AtStopPoint;
+
     private void StartGathering(TaskContext context)
     {
         var profile = _profile();
@@ -254,4 +257,6 @@ public sealed class GatherGoalsTask : IIslandTask
     public StepResult Step(TaskContext context) => _run.Step(context.UtcNow);
 
     public void Abort() => _run.Abort();
+
+    public bool CanStopHere => _run.AtStopPoint;
 }

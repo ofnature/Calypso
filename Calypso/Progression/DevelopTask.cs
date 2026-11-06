@@ -115,6 +115,9 @@ public sealed class DevelopTask : IIslandTask
         _construct.Abort();
     }
 
+    /// <summary>Between nodes while gathering for a development task; crafts and builds run to their end.</summary>
+    public bool CanStopHere => _current != null && _gathering && _gather.AtStopPoint;
+
     private void Start(TaskContext context)
     {
         _current = Plan(context.Island).FirstOrDefault(Actionable);

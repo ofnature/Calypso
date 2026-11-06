@@ -224,6 +224,9 @@ public sealed class ProgressionTask : IIslandTask
         _construct.Abort();
     }
 
+    /// <summary>Between nodes while gathering a step's materials; talks, crafts and builds run to their end.</summary>
+    public bool CanStopHere => _current?.Kind == ProgressActionKind.Gather && _gather.AtStopPoint;
+
     private void Start(TaskContext context)
     {
         _current = Decide(context.Island);

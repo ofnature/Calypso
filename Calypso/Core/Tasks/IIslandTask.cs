@@ -32,6 +32,14 @@ public interface IIslandTask
 
     /// <summary>Stop whatever is in flight (movement, open windows). Called on stop, timeout and exceptions.</summary>
     void Abort();
+
+    /// <summary>
+    /// True where a long task can be cut short and lose nothing: the unit it was on is finished (a node gathered),
+    /// nothing of Calypso's is moving the character or open, and the next run carries on from live state.
+    /// <see cref="TaskRunner.RequestStopAfterRun"/> ends the task here instead of waiting for all of it.
+    /// Default: never — the task runs to its end.
+    /// </summary>
+    bool CanStopHere => false;
 }
 
 public enum TaskState

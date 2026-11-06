@@ -146,7 +146,8 @@ public sealed class CalypsoPlugin : IDalamudPlugin
                 () => BuildStatus().ToJson(),
                 () => StartDailyLoop(),
                 RunTask,
-                () => Stop("Stopped via IPC"));
+                () => Stop("Stopped via IPC"),
+                RequestStopAfterRun);
 
             var debug = new DebugView(_data, _player, gameGui, () => _island, _workshop, _probe);
             var workshopView = new WorkshopView(_workshop, _runner, () => _island, () => _profile, () => _cycle, SaveConfig);
@@ -269,6 +270,16 @@ public sealed class CalypsoPlugin : IDalamudPlugin
     private bool RunTask(string taskId) => _profile != null && _runner.StartSingle(taskId);
 
     private void Stop(string reason) => _runner.Stop(reason);
+
+    /// <summary>IPC: another plugin (Argus, before it moves the character) wants Calypso clear once its current task is done.</summary>
+    private bool RequestStopAfterRun()
+    {
+        var wasPending = _runner.StopRequested;
+        var stopping = _runner.RequestStopAfterRun();
+        if (stopping && !wasPending)
+            _log.Information("Stop after the current task requested via IPC ({0})", _runner.Current?.Name ?? "between tasks");
+        return stopping;
+    }
 
     private void OnTaskFinished(string taskId, bool ok, string detail)
     {

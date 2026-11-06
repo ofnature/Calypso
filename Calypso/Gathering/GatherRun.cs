@@ -191,6 +191,9 @@ public sealed class GatherRun
         _act.CloseModeMenu();
     }
 
+    /// <summary>Between nodes, standing still: the last node is gathered and the next not picked — a run can end here.</summary>
+    public bool AtStopPoint => _phase == Phase.Pick && !_nav.IsMoving && !_act.Busy;
+
     private StepResult Pick(List<(int Row, int Missing)> missing, DateTime now)
     {
         var wanted = missing.Select(m => _catalog.Pouch.TryGetValue(m.Row, out var p) ? p.ItemId : 0u).Where(i => i != 0).ToList();

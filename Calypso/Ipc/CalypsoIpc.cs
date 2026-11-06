@@ -15,6 +15,7 @@ namespace Calypso.Ipc;
 /// | Calypso.StartDailyLoop   | Func&lt;bool&gt;         | false = refused (busy / not logged in)                       |
 /// | Calypso.RunTask          | Func&lt;string, bool&gt; | run one task by id; false = busy / unknown id / not logged in |
 /// | Calypso.Stop             | Action              | stop whatever is running; no-op when idle                    |
+/// | Calypso.RequestStopAfterRun | Func&lt;bool&gt;      | finish the task in progress (gathering: the node it is on), then stop; false = idle, nothing changed |
 ///
 /// Every gate is answered on the framework thread (Dalamud IPC is synchronous in the caller's thread; callers
 /// in this suite call from Framework.Update).
@@ -30,6 +31,7 @@ public sealed class CalypsoIpc : IDisposable
     private readonly ICallGateProvider<bool> _startDailyLoop;
     private readonly ICallGateProvider<string, bool> _runTask;
     private readonly ICallGateProvider<object?> _stop;
+    private readonly ICallGateProvider<bool> _requestStopAfterRun;
 
     public CalypsoIpc(
         IDalamudPluginInterface pluginInterface,
@@ -37,7 +39,8 @@ public sealed class CalypsoIpc : IDisposable
         Func<string> statusJson,
         Func<bool> startDailyLoop,
         Func<string, bool> runTask,
-        Action stop)
+        Action stop,
+        Func<bool> requestStopAfterRun)
     {
         _getVersion = pluginInterface.GetIpcProvider<int>("Calypso.GetVersion");
         _isBusy = pluginInterface.GetIpcProvider<bool>("Calypso.IsBusy");
@@ -45,6 +48,7 @@ public sealed class CalypsoIpc : IDisposable
         _startDailyLoop = pluginInterface.GetIpcProvider<bool>("Calypso.StartDailyLoop");
         _runTask = pluginInterface.GetIpcProvider<string, bool>("Calypso.RunTask");
         _stop = pluginInterface.GetIpcProvider<object?>("Calypso.Stop");
+        _requestStopAfterRun = pluginInterface.GetIpcProvider<bool>("Calypso.RequestStopAfterRun");
 
         _getVersion.RegisterFunc(() => ApiVersion);
         _isBusy.RegisterFunc(isBusy);
@@ -52,6 +56,7 @@ public sealed class CalypsoIpc : IDisposable
         _startDailyLoop.RegisterFunc(startDailyLoop);
         _runTask.RegisterFunc(runTask);
         _stop.RegisterAction(stop);
+        _requestStopAfterRun.RegisterFunc(requestStopAfterRun);
     }
 
     public void Dispose()
@@ -62,5 +67,6 @@ public sealed class CalypsoIpc : IDisposable
         _startDailyLoop.UnregisterFunc();
         _runTask.UnregisterFunc();
         _stop.UnregisterAction();
+        _requestStopAfterRun.UnregisterFunc();
     }
 }

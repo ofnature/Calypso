@@ -65,6 +65,9 @@ public sealed class TaskRunner
     /// <summary>How the last run ended ("Daily loop finished", "Stopped: ...").</summary>
     public string LastResult { get; private set; } = string.Empty;
 
+    /// <summary>A stop-after-run request is waiting for the task in progress (<see cref="RequestStopAfterRun"/>).</summary>
+    public bool StopRequested { get; private set; }
+
     /// <summary>Most recent first.</summary>
     public IReadOnlyList<RunRecord> History => _history;
 
@@ -103,10 +106,31 @@ public sealed class TaskRunner
         Finish(reason);
     }
 
+    /// <summary>
+    /// Stop once the task in progress is done (IPC <c>Calypso.RequestStopAfterRun</c>): no next task, no rest of the
+    /// loop. A task that says it <see cref="IIslandTask.CanStopHere"/> is cut short there instead of run to its end.
+    /// False, and nothing changes, when idle — so no stale request stops the next start. Asking again is not a toggle.
+    /// </summary>
+    public bool RequestStopAfterRun()
+    {
+        if (!IsBusy)
+            return false;
+
+        StopRequested = true;
+        return true;
+    }
+
     public void Tick(TaskContext context, string? blocker, TimeSpan delta)
     {
         if (!IsBusy)
             return;
+
+        // Between tasks nothing is in flight, so a requested stop happens at once; inside a task only where it says so.
+        if (StopRequested && (Current == null || (blocker == null && SafeCanStop(Current))))
+        {
+            StopAsRequested();
+            return;
+        }
 
         if (blocker != null)
         {
@@ -254,6 +278,7 @@ public sealed class TaskRunner
         _succeededThisRun.Clear();
         _elapsed = TimeSpan.Zero;
         Current = null;
+        StopRequested = false;
         State = RunnerState.Running;
         Detail = detail;
     }
@@ -262,9 +287,36 @@ public sealed class TaskRunner
     {
         Current = null;
         _singleTaskId = null;
+        StopRequested = false;
         State = RunnerState.Idle;
         Detail = string.Empty;
         LastResult = result;
+    }
+
+    private void StopAsRequested()
+    {
+        var cut = Current;
+        if (cut == null)
+        {
+            // A single run whose task already finished keeps that task's result.
+            Finish(IsSingleRun && _singleTaskStarted ? LastResult : "Stopped after the task in progress, as requested");
+            return;
+        }
+
+        AbortCurrent();
+        Finish($"Stopped during {cut.Name} at a safe point, as requested (the next run carries on)");
+    }
+
+    private static bool SafeCanStop(IIslandTask task)
+    {
+        try
+        {
+            return task.CanStopHere;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void AbortCurrent()
