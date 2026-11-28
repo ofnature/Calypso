@@ -37,6 +37,9 @@ public sealed class TalkRun
     private DateTime _lastMenuChoice;
     private string _lastChoice = string.Empty;
 
+    /// <summary>Which entry to take in a menu (by addon name); null = what's wanted isn't offered. Unset = the first.</summary>
+    private Func<string, int?>? _choose;
+
     public TalkRun(IslandActions act, IslandTravel nav)
     {
         _act = act;
@@ -45,8 +48,12 @@ public sealed class TalkRun
 
     public string Who => _candidates.FirstOrDefault()?.Name ?? "?";
 
-    public void Begin(IReadOnlyList<IslandNpc> npcs, int progress, DateTime now)
+    // [REPLACED: every menu took its first option — a mammet's "Expand the cropland." is the second entry of its menu
+    // (probes 14/15), so a caller can say which]
+    // public void Begin(IReadOnlyList<IslandNpc> npcs, int progress, DateTime now)
+    public void Begin(IReadOnlyList<IslandNpc> npcs, int progress, DateTime now, Func<string, int?>? choose = null)
     {
+        _choose = choose;
         // Several instances share a name (three furballs); try the closest first.
         _candidates = npcs.OrderBy(n => _act.DistanceTo(n.Position)).ToList();
         _startProgress = progress;
@@ -78,12 +85,26 @@ public sealed class TalkRun
             if (_menuChoices >= MaxMenuChoices)
                 return StepResult.Failed($"the {Who} kept asking ({menu}) after {MaxMenuChoices} answers — pick by hand and tell Calypso which");
 
-            _act.FireCallback(menu, true, 0); // SelectString / SelectIconString: entry 0; SelectYesno: 0 = Yes
+            // [REPLACED: always the first option]
+            // _act.FireCallback(menu, true, 0); // SelectString / SelectIconString: entry 0; SelectYesno: 0 = Yes
+            var pick = 0;
+            if (_choose != null)
+            {
+                if (_choose(menu) is not { } chosen)
+                {
+                    _act.CloseAddon(menu);
+                    return StepResult.Failed($"the {Who} doesn't offer that right now");
+                }
+
+                pick = chosen;
+            }
+
+            _act.FireCallback(menu, true, pick); // SelectString / SelectIconString: entry index; SelectYesno: 0 = Yes
             _menuChoices++;
             _lastMenuChoice = now;
-            _lastChoice = $" (took the first option in {menu})";
+            _lastChoice = pick == 0 ? $" (took the first option in {menu})" : $" (took option {pick + 1} in {menu})";
             _eventEnded = DateTime.MaxValue; // the menu is part of the talk
-            return StepResult.Running($"answering the {Who}: first option in {menu}");
+            return StepResult.Running($"answering the {Who}: option {pick + 1} in {menu}");
         }
 
         return _talking ? Talking(now) : Approach(now);

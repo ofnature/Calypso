@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Calypso.Core;
 using Calypso.Core.Progression;
@@ -56,9 +57,66 @@ public sealed class ConstructRun
         _layout = layout;
     }
 
+    /// <summary>
+    /// Upgrade the cozy cabin to its next tier at its own logboard. Probe 12 (Korha 2026-11-12, Cozy Cabin II): the same
+    /// clicks as a construction — the menu's first option is "Renovate the cozy cabin.", MJIBuilding shows the next tier
+    /// at [12], and the cabin's level goes up as soon as the cutscene prompt is answered (no construction time).
+    /// Only the cabin: a workshop's or granary's upgrade isn't recorded.
+    /// </summary>
+    public void BeginUpgrade(Buildable build, BuildingPlace place, IslandSnapshot island, DateTime now)
+    {
+        Begin(build, island, now);
+        _place = place;
+        _upgradeFrom = island.CabinLevel;
+    }
+
+    /// <summary>The cabin's level when an upgrade began; 0 = this run constructs something new.</summary>
+    private int _upgradeFrom;
+
+    /// <summary>
+    /// Construct a landmark at a free landmark place. Probe 16 (Korha 2026-11-12, Quixotic Windmill at Landmark I,
+    /// EObj 2013010): the logboard offers "Construct a landmark." / "Nothing."; MJIBuilding lists the choices as
+    /// name/icon pairs from [12] ("Quixotic Windmill", icon, "Towering Tree Fort", icon); [i:1, i:n] selects the n-th,
+    /// then the same [0,1] → [2,U] → [3,U] + [-2] as any construction. No cutscene prompt; one line of talk follows.
+    /// The place then holds the landmark's row (MJIManager landmark ids).
+    /// </summary>
+    public void BeginLandmark(Buildable build, BuildingPlace place, int landmarkRow, IslandSnapshot island, DateTime now)
+    {
+        Begin(build, island, now);
+        _place = place;
+        _landmarkRow = landmarkRow;
+    }
+
+    /// <summary>The MJILandmark row being built; 0 = not a landmark.</summary>
+    private int _landmarkRow;
+
+    /// <summary>
+    /// Finish a construction whose time has run out: walk to its place's logboard and interact — that is all there is to
+    /// it (user 2026-11-28, Korha at the Facility I Logboard, EObj 2013005; NOT probe-recorded). Whatever follows is
+    /// handled the cautious way: talk is advanced, a prompt shaped like the recorded "Skip cutscene?" gets its first
+    /// option, and the board's own "What will you do?" menu — which would mean the board wants something else — stops
+    /// the run. Done when <paramref name="done"/> says the place is no longer under construction.
+    /// </summary>
+    public void BeginComplete(string name, BuildingPlace place, Func<IslandSnapshot, bool> done, IslandSnapshot island, DateTime now)
+    {
+        Begin(new Buildable(-1, name, name, false, Array.Empty<(int, int)>()), island, now);
+        _place = place;
+        _done = done;
+    }
+
+    /// <summary>Set while completing: true once the place is no longer under construction.</summary>
+    private Func<IslandSnapshot, bool>? _done;
+
+    /// <summary>Which entry of the construction window is the wanted one (1 = first).</summary>
+    private int _entry = 1;
+
     public void Begin(Buildable build, IslandSnapshot island, DateTime now)
     {
         _build = build;
+        _upgradeFrom = 0;
+        _landmarkRow = 0;
+        _done = null;
+        _entry = 1;
         _place = _layout.FreePlaces(build.Building, island).FirstOrDefault();
         _startProgress = island.Progress;
         _clicks = _interactTries = _skipAnswers = 0;
@@ -73,7 +131,13 @@ public sealed class ConstructRun
         if (Built(island))
         {
             if (!_act.Busy && !_act.IsAddonVisible(Menu))
-                return StepResult.Succeeded($"constructed {_build.TierName}");
+            {
+                _act.ReleaseDialogue();
+                return StepResult.Succeeded($"{(_done != null ? "completed" : "constructed")} {_build.TierName}");
+            }
+
+            if (_act.InEvent)
+                _act.KeepDialogueAdvancing(); // a landmark is followed by a line of talk (probe 16)
             var r = Answer(now); // the cutscene prompt can come after the building already counts as built
             return r.Outcome == StepOutcome.Failed ? StepResult.Succeeded($"constructed {_build.TierName} ({r.Detail})") : r;
         }
@@ -86,19 +150,55 @@ public sealed class ConstructRun
             Phase.Walk => Walk(now),
             Phase.Menu => ChooseConstruct(now),
             Phase.Window => Click(now),
-            Phase.After => now - _phaseStart < TimeSpan.FromSeconds(45)
-                ? Answer(now)
-                : StepResult.Failed($"{_build.TierName} did not appear after confirming the construction"),
+            // [REPLACED: completing at a logboard has its own waiting rules]
+            // Phase.After => now - _phaseStart < TimeSpan.FromSeconds(45)
+            //     ? Answer(now)
+            //     : StepResult.Failed($"{_build.TierName} did not appear after confirming the construction"),
+            Phase.After => _done != null ? AfterComplete(now)
+                : now - _phaseStart < TimeSpan.FromSeconds(45)
+                    ? Answer(now)
+                    : StepResult.Failed($"{_build.TierName} did not appear after confirming the construction"),
             _ => StepResult.Failed("unknown phase"),
         };
     }
 
-    public void Abort() => _nav.Stop();
+    // [REPLACED: the dialogue lease taken after a landmark has to be given back too]
+    // public void Abort() => _nav.Stop();
+    public void Abort()
+    {
+        _nav.Stop();
+        _act.ReleaseDialogue();
+    }
 
-    private bool Built(IslandSnapshot island) =>
-        island.Progress != _startProgress
-        || (_build.Building == 0 ? island.CabinLevel > 0
-            : (_build.Building == 1 ? island.Workshops : island.Granaries).Any(b => b.IsBuilt && b.PlaceId == _place?.Row));
+    // [REPLACED: a cabin counted as built at any level, so an upgrade would have "finished" before it started]
+    // private bool Built(IslandSnapshot island) =>
+    //     island.Progress != _startProgress
+    //     || (_build.Building == 0 ? island.CabinLevel > 0
+    //         : (_build.Building == 1 ? island.Workshops : island.Granaries).Any(b => b.IsBuilt && b.PlaceId == _place?.Row));
+    /// <summary>After interacting with a finished construction's logboard: let its scene play out, try again if nothing happened.</summary>
+    private StepResult AfterComplete(DateTime now)
+    {
+        if (_act.InEvent)
+            _act.KeepDialogueAdvancing();
+        if (now - _phaseStart > TimeSpan.FromSeconds(45))
+            return StepResult.Failed($"{_build.TierName} is still under construction after using its logboard — complete it by hand with the probe recording");
+        if (!_act.Busy && !_act.IsAddonVisible(Menu) && now - _phaseStart > TimeSpan.FromSeconds(8) && _interactTries < 3)
+        {
+            Enter(Phase.Walk, now);
+            return StepResult.Running("trying the logboard again");
+        }
+
+        return Answer(now);
+    }
+
+    private bool Built(IslandSnapshot island) => _done != null ? _done(island)
+        : _landmarkRow > 0
+        ? _place != null && _place.Row < island.LandmarkIds.Count && island.LandmarkIds[_place.Row] == _landmarkRow
+        : _upgradeFrom > 0
+        ? island.CabinLevel > _upgradeFrom
+        : island.Progress != _startProgress
+          || (_build.Building == 0 ? island.CabinLevel > 0
+              : (_build.Building == 1 ? island.Workshops : island.Granaries).Any(b => b.IsBuilt && b.PlaceId == _place?.Row));
 
     private StepResult Walk(DateTime now)
     {
@@ -114,6 +214,17 @@ public sealed class ConstructRun
 
         if (board != null && _act.DistanceTo(board.Position) <= InteractRange && !_nav.IsMoving)
         {
+            if (_done != null)
+            {
+                if (_act.Busy)
+                    return StepResult.Running($"completing {_build.TierName}");
+                _interactTries++;
+                _lastAction = now;
+                _act.Interact(board);
+                Enter(Phase.After, now);
+                return StepResult.Running($"completing {_build.TierName} at its logboard");
+            }
+
             if (_act.IsAddonVisible(Menu))
             {
                 Enter(Phase.Menu, now);
@@ -196,11 +307,26 @@ public sealed class ConstructRun
         if (_clicks == 0)
         {
             var shown = _act.AddonStrings(Window);
-            var entry = shown.Count > TierNameIndex ? shown[TierNameIndex] : null;
-            if (!string.Equals(entry, _build.TierName, StringComparison.OrdinalIgnoreCase))
+            // [REPLACED: only the first entry was looked at — a landmark place lists its choices as name/icon pairs
+            // from [12] (probe 16), so the wanted one is looked up among them]
+            // var entry = shown.Count > TierNameIndex ? shown[TierNameIndex] : null;
+            // if (!string.Equals(entry, _build.TierName, StringComparison.OrdinalIgnoreCase))
+            // {
+            //     _act.FireCallback(Window, false, -2);
+            //     return StepResult.Failed($"the construction window offers \"{entry}\", not {_build.TierName} — construct it by hand");
+            // }
+            var offered = new List<string>();
+            for (var i = TierNameIndex; i < shown.Count; i += 2)
+            {
+                if (!string.IsNullOrEmpty(shown[i]))
+                    offered.Add(shown[i]!);
+            }
+
+            _entry = offered.FindIndex(o => string.Equals(o, _build.TierName, StringComparison.OrdinalIgnoreCase)) + 1;
+            if (_entry == 0)
             {
                 _act.FireCallback(Window, false, -2);
-                return StepResult.Failed($"the construction window offers \"{entry}\", not {_build.TierName} — construct it by hand");
+                return StepResult.Failed($"the construction window offers \"{string.Join(" / ", offered)}\", not {_build.TierName} — construct it by hand");
             }
         }
 
@@ -208,7 +334,9 @@ public sealed class ConstructRun
         switch (_clicks++)
         {
             case 0:
-                _act.FireCallback(Window, true, 1, 1);
+                // [REPLACED: always the first entry]
+                // _act.FireCallback(Window, true, 1, 1);
+                _act.FireCallback(Window, true, 1, _entry);
                 break;
             case 1:
                 _act.FireCallback(Window, true, 0, 1);
@@ -236,6 +364,14 @@ public sealed class ConstructRun
             var options = _act.AddonStrings(Menu).Skip(7).Where(s => s != null).ToList();
             if (options.Count != 2)
                 return StepResult.Failed($"an unexpected menu after construction ({string.Join(" / ", options)})");
+
+            // Completing is unrecorded: only the cutscene prompt's shape is answered. Recorded three times as
+            // [U, U, title, U, U, i:0, U, yes, no]; a logboard's own menu is [U, U, title, U, i:0, i:4, i:0, …].
+            if (_done != null && _act.AddonInts(Menu) is { Count: > 4 } shape && shape[4] != null)
+            {
+                _act.CloseAddon(Menu);
+                return StepResult.Failed($"the logboard opened a menu ({string.Join(" / ", options)}) instead of completing {_build.TierName} — do it by hand with the probe recording");
+            }
             _lastAction = now;
             _act.FireCallback(Menu, true, 0);
             return StepResult.Running("skipping the cutscene");

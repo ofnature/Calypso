@@ -116,6 +116,8 @@ public sealed unsafe class IslandStateReader
             Farm = new BuildingState(island.Farm.Level, island.Farm.UnderConstruction, island.Farm.HoursToCompletion),
             Pasture = new BuildingState(island.Pasture.Level, island.Pasture.UnderConstruction, island.Pasture.HoursToCompletion),
             LandmarkIds = island.LandmarkIds.ToArray(),
+            LandmarkUnderConstruction = Array.ConvertAll(island.LandmarkUnderConstruction.ToArray(), b => b != 0),
+            LandmarkHours = island.LandmarkHoursToCompletion.ToArray(),
             CycleDay = mji->CurrentCycleDay,
             RestDays = mji->CraftworksRestDays.ToArray(),
             Popularity = mji->CurrentPopularity,

@@ -106,9 +106,9 @@ public sealed class CalypsoPlugin : IDalamudPlugin
             var progression = new ProgressionTask(layout, _data, actions, gatherRun, new TalkRun(actions, travel), new CraftRun(actions, layout, actions.ItemCount),
                 new ModeRun(actions, travel, _data), tools, actions.ItemCount, PouchItem, new ConstructRun(actions, travel, layout),
                 _config.AnimalSpots);
-            var development = new DevelopmentData(dataManager, layout, log);
+            var development = new DevelopmentData(dataManager, layout, log, () => actions.ItemCount(CowrieShop.SeafarersCowrie));
             var develop = new DevelopTask(development, progression, layout, gatherRun, new CraftRun(actions, layout, actions.ItemCount),
-                new ConstructRun(actions, travel, layout), row => actions.ItemCount(PouchItem(row)));
+                new ConstructRun(actions, travel, layout), new TalkRun(actions, travel), actions, row => actions.ItemCount(PouchItem(row)));
             var gatherGoals = new GatherGoalsTask(gatherRun, () => _profile, row => actions.ItemCount(PouchItem(row)));
             // What selling must leave behind: the character's gather goals and the workshop plan's gather targets.
             int Reserved(int pouchRow) => _profile == null ? 0 : Math.Max(

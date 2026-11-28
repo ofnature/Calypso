@@ -52,6 +52,13 @@ public sealed record IslandSnapshot
     /// <summary>IslandState.LandmarkIds — MJILandmark row per landmark slot, 0 = empty.</summary>
     public IReadOnlyList<byte> LandmarkIds { get; init; } = Array.Empty<byte>();
 
+    /// <summary>
+    /// Per landmark place: still under construction, and the hours left (IslandState.LandmarkUnderConstruction /
+    /// LandmarkHoursToCompletion — Korha's Windmill read 1 and 12 when built on 2026-11-12, 1 and 0 sixteen days later).
+    /// </summary>
+    public IReadOnlyList<bool> LandmarkUnderConstruction { get; init; } = Array.Empty<bool>();
+    public IReadOnlyList<byte> LandmarkHours { get; init; } = Array.Empty<byte>();
+
     // ---- Workshop cycle (MJIManager) ----
 
     /// <summary>MJIManager.CurrentCycleDay. Range/base (0- or 1-based) is UNVERIFIED — Debug tab compares it to <see cref="IslandCycle"/>.</summary>

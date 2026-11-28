@@ -57,6 +57,12 @@ public sealed unsafe class IslandActions
     public IEnumerable<IGameObject> NearbyGatheringPoints(IReadOnlySet<uint> nodeBaseIds) =>
         _objects.Where(o => o.IsTargetable && (nodeBaseIds.Contains(o.BaseId) || o.ObjectKind == ObjectKind.GatheringPoint));
 
+    /// <summary>
+    /// Every loaded island node object, gathered-out ones included: a gathered node keeps its model and its collision
+    /// and only stops being targetable until it respawns (Korha 2026-11-12 / 2026-11-28).
+    /// </summary>
+    public IEnumerable<IGameObject> NodeObjects(IReadOnlySet<uint> nodeBaseIds) => _objects.Where(o => nodeBaseIds.Contains(o.BaseId));
+
     /// <summary>How many of an item the character holds (Isleventory included — read the way visland does).</summary>
     public int ItemCount(uint itemId)
     {
@@ -66,6 +72,19 @@ public sealed unsafe class IslandActions
 
     /// <summary>Targetable loaded objects matching <paramref name="match"/>.</summary>
     public IEnumerable<IGameObject> Nearby(Func<IGameObject, bool> match) => _objects.Where(o => o.IsTargetable && match(o));
+
+    /// <summary>
+    /// An action used a moment ago still holds its animation lock (ActionManager.AnimationLock, seconds left). An
+    /// interaction sent during it is dropped: a Sprint 0.4 s before the click cost Korha a gather on 2026-11-28 09:48.
+    /// </summary>
+    public bool AnimationLocked
+    {
+        get
+        {
+            var am = FFXIVClientStructs.FFXIV.Client.Game.ActionManager.Instance();
+            return am != null && am->AnimationLock > 0f;
+        }
+    }
 
     public float DistanceTo(Vector3 p) => PlayerPosition is { } me ? Vector3.Distance(me, p) : float.MaxValue;
 
@@ -336,6 +355,26 @@ public sealed unsafe class IslandActions
             list.Add(v.Type is AtkValueType.String or AtkValueType.ManagedString or AtkValueType.ConstString
                 ? v.String.Value == null ? string.Empty : v.String.ToString()
                 : null);
+        }
+
+        return list;
+    }
+
+    /// <summary>The open window's AtkValues, whole numbers only (null for every other type). Empty when it isn't open.</summary>
+    public IReadOnlyList<long?> AddonInts(string name, int max = 64)
+    {
+        var a = _gameGui.GetAddonByName(name);
+        if (a.IsNull || !a.IsVisible)
+            return Array.Empty<long?>();
+        var unit = (AtkUnitBase*)a.Address;
+        if (unit->AtkValues == null)
+            return Array.Empty<long?>();
+
+        var list = new List<long?>();
+        for (var i = 0; i < unit->AtkValuesCount && i < max; i++)
+        {
+            var v = unit->AtkValues[i];
+            list.Add(v.Type == AtkValueType.Int ? v.Int : v.Type == AtkValueType.UInt ? (long?)v.UInt : null);
         }
 
         return list;

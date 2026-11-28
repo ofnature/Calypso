@@ -49,6 +49,15 @@ public sealed unsafe class GatherTools
 
     private readonly HashSet<string> _underwater;
 
+    /// <summary>
+    /// Node types that stand in the way: MJIGatheringObject.Unknown0 = 1 (the four trees) and 8 (the ten rocks, Bluish
+    /// Rock among them). Their models are solid but are not in the navmesh — Korha wedged in a Bluish Rock on
+    /// 2026-11-28. Plants (2) and mounds (4) are not counted.
+    /// </summary>
+    public IReadOnlySet<string> SolidNodes => _solid;
+
+    private readonly HashSet<string> _solid;
+
     /// <summary>Isleventory cap for an island item (Item.StackSize).</summary>
     public int StackSize(uint itemId) => _stackSize.GetValueOrDefault(itemId, 999);
 
@@ -72,6 +81,11 @@ public sealed unsafe class GatherTools
         // gathering confirms or corrects it.
         var eobjNames = data.GetExcelSheet<EObjName>();
         _underwater = data.GetExcelSheet<MJIGatheringObject>().Where(o => o.Unknown0 == 16 && o.Name.RowId != 0)
+            .Select(o => eobjNames.GetRowOrDefault(o.Name.RowId)?.Singular.ExtractText() ?? string.Empty)
+            .Where(n => n.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        _solid = data.GetExcelSheet<MJIGatheringObject>().Where(o => o.Unknown0 is 1 or 8 && o.Name.RowId != 0)
             .Select(o => eobjNames.GetRowOrDefault(o.Name.RowId)?.Singular.ExtractText() ?? string.Empty)
             .Where(n => n.Length > 0)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);

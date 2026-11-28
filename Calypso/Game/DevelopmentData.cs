@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Calypso.Core;
 using Calypso.Core.Development;
+using Calypso.Core.Progression;
 using Dalamud.Plugin.Services;
 using Lumina.Excel.Sheets;
 
@@ -17,11 +18,32 @@ public sealed class DevelopmentData
     private readonly IslandLayout _layout;
     private readonly HashSet<int> _gatheringKeyItems;
     private readonly HashSet<int> _builderKeyItems;
-    private readonly List<(int Row, int DevelopmentLevel)> _landmarkPlaces;
+    // [REPLACED: no logboard — constructing a landmark needs to know where its place's board is]
+    // private readonly List<(int Row, int DevelopmentLevel)> _landmarkPlaces;
+    private readonly List<(int Row, int DevelopmentLevel, uint Logboard)> _landmarkPlaces;
+    private readonly Func<int> _cowries;
 
-    public DevelopmentData(IDataManager data, IslandLayout layout, IPluginLog log)
+    /// <summary>
+    /// The mammets that expand the cropland (kind 0, Produce Producer) and the pasture (kind 1, Creature Comforter) —
+    /// ENpc ids from probes 15 and 14 (Korha 2026-11-12); no sheet links them to MJIFarmPastureRank.
+    /// </summary>
+    public static uint ExpansionNpc(int kind) => kind == 0 ? 1043465u : 1043466u;
+
+    public IReadOnlyList<ExpansionTier> Expansions { get; }
+
+    /// <param name="cowries">Seafarer's cowries held.</param>
+    public DevelopmentData(IDataManager data, IslandLayout layout, IPluginLog log, Func<int> cowries)
     {
         _layout = layout;
+        _cowries = cowries;
+
+        // MJIFarmPastureRank: one row per place kind, RankData[level].Unknown1 = cowries to reach that level (0, 1000,
+        // 1500 for both rows — VERIFIED for level II by probes 14/15), Unknown7 = slots (5/10/20).
+        Expansions = data.GetExcelSheet<MJIFarmPastureRank>().Where(r => r.RowId <= 1)
+            .SelectMany(r => Enumerable.Range(2, Math.Max(0, r.RankData.Count - 2))
+                .Select(level => new ExpansionTier((int)r.RowId, level, $"{(r.RowId == 0 ? "Cropland" : "Pasture")} {new string('I', level)}",
+                    (int)r.RankData[level].Unknown1)))
+            .ToList();
 
         Tiers = data.GetSubrowExcelSheet<MJIBuilding>().SelectMany(s => s)
             .Where(b => b.Name.IsValid)
@@ -34,7 +56,10 @@ public sealed class DevelopmentData
             .ToList();
 
         // MJILandmarkPlace.Unknown3 = development level the place needs (same byte as MJIBuildingPlace, +0x10).
-        _landmarkPlaces = data.GetExcelSheet<MJILandmarkPlace>().Select(p => ((int)p.RowId, (int)p.Unknown3)).ToList();
+        // .Name = its logboard EObj (row 0 → 2013010, "Landmark I Logboard" in probe 16).
+        // [REPLACED: without the logboard]
+        // _landmarkPlaces = data.GetExcelSheet<MJILandmarkPlace>().Select(p => ((int)p.RowId, (int)p.Unknown3)).ToList();
+        _landmarkPlaces = data.GetExcelSheet<MJILandmarkPlace>().Select(p => ((int)p.RowId, (int)p.Unknown3, p.Name.RowId)).ToList();
 
         var residents = data.GetExcelSheet<ENpcResident>();
         Pathfinders = data.GetExcelSheet<MJIVillageDevelopment>().Where(v => v.RowId > 0 && v.ENPC.RowId != 0)
@@ -70,10 +95,31 @@ public sealed class DevelopmentData
         island.LandmarkIds,
         _layout.FreePlaces(1, island).Count(),
         _landmarkPlaces.Count(p => p.DevelopmentLevel <= island.VillageDevelopmentLevel && p.Row < island.LandmarkIds.Count && island.LandmarkIds[p.Row] == 0),
-        pouchCount);
+        pouchCount,
+        island.Farm,
+        island.Pasture,
+        _cowries(),
+        island.LandmarkUnderConstruction,
+        island.LandmarkHours);
 
+    /// <summary>A landmark place (MJILandmarkPlace row) with its logboard, or null.</summary>
+    public BuildingPlace? LandmarkPlace(int row) => _landmarkPlaces
+        .Where(p => p.Row == row)
+        .Select(p => new BuildingPlace(p.Row, p.Logboard, false, p.DevelopmentLevel))
+        .FirstOrDefault();
+
+    /// <summary>The first landmark place that is open at the village's development level and empty.</summary>
+    public BuildingPlace? FreeLandmarkPlace(IslandSnapshot island) => _landmarkPlaces
+        .Where(p => p.DevelopmentLevel <= island.VillageDevelopmentLevel && p.Row < island.LandmarkIds.Count && island.LandmarkIds[p.Row] == 0)
+        .OrderBy(p => p.Row)
+        .Select(p => new BuildingPlace(p.Row, p.Logboard, false, p.DevelopmentLevel))
+        .FirstOrDefault();
+
+    // [REPLACED: without the cropland/pasture expansions]
+    // public IReadOnlyList<DevelopmentTask> Plan(IslandSnapshot island, Func<int, int> pouchCount) =>
+    //     DevelopmentPlanner.Plan(Input(island, pouchCount), Tiers, Landmarks, Pathfinders, Tools());
     public IReadOnlyList<DevelopmentTask> Plan(IslandSnapshot island, Func<int, int> pouchCount) =>
-        DevelopmentPlanner.Plan(Input(island, pouchCount), Tiers, Landmarks, Pathfinders, Tools());
+        DevelopmentPlanner.Plan(Input(island, pouchCount), Tiers, Landmarks, Pathfinders, Tools(), Expansions);
 
     private static IReadOnlyList<(int, int)> Materials(IEnumerable<uint> rows, IEnumerable<byte> amounts) =>
         rows.Zip(amounts).Where(m => m.Second > 0 && m.First != 255).Select(m => ((int)m.First, (int)m.Second)).ToList();

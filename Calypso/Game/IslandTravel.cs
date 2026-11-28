@@ -119,6 +119,9 @@ public sealed unsafe class IslandTravel
         }
     }
 
+    /// <summary>See <see cref="NavClient.AvoidCircles"/>.</summary>
+    public bool AvoidCircles(string owner, float[] circles, int seconds) => _nav.AvoidCircles(owner, circles, seconds);
+
     public void Stop()
     {
         _returning = false;

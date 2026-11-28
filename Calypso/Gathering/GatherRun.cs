@@ -39,6 +39,7 @@ public sealed class GatherRun
         Pick,
         Travel,
         Collect,
+        Escape,
     }
 
     private readonly IslandActions _act;
@@ -96,6 +97,90 @@ public sealed class GatherRun
     private readonly Dictionary<string, int> _unreachable = new(StringComparer.OrdinalIgnoreCase);
     private const int UnreachableLimit = 3;
 
+    /// <summary>
+    /// A gathered node stays drawn but untargetable, and comes back once about this many OTHER nodes have been gathered
+    /// (user, Korha 2026-11-12: all 8 Bluish Rocks of the copper area gathered, then nothing to pick for 8 minutes).
+    /// </summary>
+    private const int RespawnAfter = 10;
+
+    /// <summary>Other nodes gathered in a row to bring the wanted ones back, before giving up on that.</summary>
+    private const int FillerLimit = RespawnAfter + 2;
+
+    /// <summary>A filler node must stand this close to where a wanted node stood, so the run stays in its area.</summary>
+    private const float FillerRange = 60f;
+
+    private int _fillers;
+    private bool _filler;
+
+    // ---- wedged against a node ----
+    // A node's rock or tree is solid but isn't in the navmesh, so a route can run straight through the one just
+    // gathered: Korha walked into the Bluish Rock at <560.9, 20.8, 173.1>, wedged 0.9 y from its centre, and Ariadne
+    // re-tried the same path for 80 s without moving her (2026-11-28 09:21). Three rocks tried from that spot were
+    // each counted "unreachable", which is the limit for skipping the whole node type — so every Bluish Rock after
+    // that was passed by. Now: no ground gained since the walk began = wedged, not unreachable; step back from the
+    // node, go round its side, then carry on to the same target.
+
+    /// <summary>Less ground than this gained since a walk began = the way is blocked right here.</summary>
+    private const float StuckRadius = 3f;
+
+    /// <summary>How far from the blocking node's centre the way round is taken.</summary>
+    private const float EscapeDistance = 7f;
+
+    /// <summary>A node this close is taken to be what she is wedged against.</summary>
+    private const float BlockRange = 6f;
+
+    private const int MaxEscapes = 3;
+    private const int StuckTargetLimit = 6;
+
+    private readonly Queue<Vector3> _escapeLegs = new();
+    private Vector3 _travelStart;
+    private int _escapes;
+    private int _stuckTargets;
+
+    // ---- telling Ariadne where the rocks and trees are ----
+    // Ariadne.Avoid.Circles, held while a run walks and renewed every second with a 6 s lease (it lapses by itself
+    // when the run ends). Ariadne's own numbers (ariadne-node-collision-request.md, 2026-11-28): a circle keeps its
+    // radius only when start and goal are both further than radius + 1.25 from it; beside a node it shrinks (2.3 y
+    // away → 1.05 y, the route passes 1.19 y from the centre), within 1.25 y it is dropped, and the goal node's own
+    // circle is always dropped. So this is for nodes passed on the way; getting off the node just gathered is still
+    // the wedged handling above (and Ariadne's own step back).
+    private const string AvoidOwner = "Calypso.GatherNodes";
+    private const float AvoidRadius = 2.25f;
+    private const int AvoidMax = 64;
+    private const int AvoidLeaseSeconds = 6;
+    private DateTime _lastAvoid;
+
+    private void HoldNodeCircles(DateTime now)
+    {
+        if (now - _lastAvoid < TimeSpan.FromSeconds(1))
+            return;
+        _lastAvoid = now;
+
+        var circles = _act.NodeObjects(_layout.NodeBaseIds)
+            .Where(o => _tools.SolidNodes.Contains(o.Name.TextValue))
+            .OrderBy(o => _act.DistanceTo(o.Position))
+            .Take(AvoidMax)
+            .SelectMany(o => new[] { o.Position.X, o.Position.Y, o.Position.Z, AvoidRadius })
+            .ToArray();
+        _nav.AvoidCircles(AvoidOwner, circles, AvoidLeaseSeconds);
+    }
+
+    // ---- an interaction that never started ----
+    // Korha 2026-11-28 09:48:35: reached the Bluish Rock at <689.3, 10.4, 210.0>, interacted, and no gather began (no
+    // OccupiedInQuestEvent, no loot — a plugin was installing and the game hitched). After 6 s that read as "gave
+    // nothing (bag full?)", which skips the node TYPE for the run: she toured the copper area without touching a
+    // rock. A gather that began shows as Busy for about 2.4 s (measured 09:21:55). So: never Busy = it never started
+    // → interact again; a node that still doesn't respond is left alone for a while, and its type is only given up
+    // when a second node does the same (which is what a full bag would look like if the game refuses silently).
+    private const int MaxInteracts = 3;
+    private const int NoResponseNodes = 2;
+    private bool _sawGather;
+    private int _interacts;
+    private readonly Dictionary<string, int> _noResponse = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gathering spots below this height are under the sea (surface = Y 0) — skipped until diving exists.</summary>
+    private const float UnderwaterSpotY = -3f;
+
     /// <summary>Gather until each pouch row reaches its absolute target count (capped at the stack size).</summary>
     public void Begin(IReadOnlyDictionary<int, int> targets, DateTime now)
     {
@@ -106,6 +191,13 @@ public sealed class GatherRun
         _navMissingSince = null;
         _seenAt.Clear();
         _spotChecked.Clear();
+        _fillers = 0;
+        _filler = false;
+        _escapes = 0;
+        _stuckTargets = 0;
+        _escapeLegs.Clear();
+        _noResponse.Clear();
+        _interacts = 0;
         foreach (var (row, n) in targets)
             _targets[row] = Math.Min(n, StackCap);
         _node = null;
@@ -124,6 +216,7 @@ public sealed class GatherRun
     public StepResult Step(DateTime now)
     {
         _nav.Update(now);
+        HoldNodeCircles(now);
         var shortRows = Missing().ToList();
         var missing = shortRows.Where(m => MissingTool(m.Row) == null).ToList();
         if (shortRows.Count == 0)
@@ -180,6 +273,9 @@ public sealed class GatherRun
 
             case Phase.Collect:
                 return Collect(now);
+
+            case Phase.Escape:
+                return Escape(now);
         }
 
         return StepResult.Failed("unknown phase");
@@ -188,6 +284,7 @@ public sealed class GatherRun
     public void Abort()
     {
         _nav.Stop();
+        _nav.AvoidCircles(AvoidOwner, Array.Empty<float>(), 0);
         _act.CloseModeMenu();
     }
 
@@ -252,14 +349,42 @@ public sealed class GatherRun
             _spot = null;
             _nodeName = node.Name.TextValue;
             _navTries = 0;
+            _filler = false;
+            _fillers = 0;
             _nav.MoveCloseTo(node.Position, InteractRange - 1f);
-            Enter(Phase.Travel, now);
+            Depart(now);
             return StepResult.Running($"going to {_nodeName}");
         }
 
         // No producer loaded: go back to where producers of what's wanted stood earlier this run — gathered nodes respawn
         // (Saar "ran out of nodes" mining copper, 2026-10-22). The place visited longest ago first.
         var producers = _seenAt.Keys.Where(n => _book.BestRate(n, wanted) > 0 && !_gaveNothing.Contains(n)).ToHashSet();
+
+        // The wanted nodes stood here and are gathered out: they come back after RespawnAfter other gathers, not with
+        // time, so gather whatever else is close instead of walking between the empty ones (Korha 2026-11-12).
+        if (producers.Count > 0 && _fillers < FillerLimit)
+        {
+            var stood = _seenAt.Where(kv => producers.Contains(kv.Key)).SelectMany(kv => kv.Value).ToList();
+            var filler = Candidates(now)
+                .Where(o => !_gaveNothing.Contains(o.Name.TextValue) && _unreachable.GetValueOrDefault(o.Name.TextValue) < UnreachableLimit
+                            && !_tools.UnderwaterNodes.Contains(o.Name.TextValue) && !AllFull(o.Name.TextValue))
+                .Where(o => stood.Any(p => Vector3.Distance(p, o.Position) <= FillerRange))
+                .OrderBy(o => _act.DistanceTo(o.Position))
+                .FirstOrDefault();
+            if (filler != null)
+            {
+                _node = filler;
+                _spot = null;
+                _nodeName = filler.Name.TextValue;
+                _navTries = 0;
+                _filler = true;
+                _fillers++;
+                _nav.MoveCloseTo(filler.Position, InteractRange - 1f);
+                Depart(now);
+                return StepResult.Running($"gathering {_nodeName} nearby so {string.Join(" / ", producers.Take(2))} comes back ({_fillers}/{RespawnAfter})");
+            }
+        }
+
         var back = _seenAt.Where(kv => producers.Contains(kv.Key))
             .SelectMany(kv => kv.Value)
             .Where(p => !_spotChecked.TryGetValue(p, out var t) || now - t > SpotCooldown)
@@ -274,7 +399,7 @@ public sealed class GatherRun
             _spotInArea = true; // must actually get there before it counts as checked
             _navTries = 0;
             _nav.MoveCloseTo(where, 10f);
-            Enter(Phase.Travel, now);
+            Depart(now);
             return StepResult.Running($"back to where {string.Join(" / ", producers.Take(2))} stood");
         }
 
@@ -284,7 +409,11 @@ public sealed class GatherRun
         // var spot = _layout.GatherSpots
         //     .Where(s => !_spotChecked.TryGetValue(s, out var t) || now - t > SpotCooldown)
         //     .OrderBy(s => _act.DistanceTo(s))
+        // TEMPORARY, like GatherTools.UnderwaterNodes: spots on the sea bed (the sea surface is Y 0; these sit at Y -40
+        // and deeper) can't be reached until diving is built — Korha swam out over <741, -44, 125> and trod water
+        // 34 y above it (2026-11-12).
         var spot = _layout.GatherSpots
+            .Where(s => s.Y > UnderwaterSpotY)
             .Where(s => !_spotChecked.TryGetValue(s, out var t) || now - t > SpotCooldown)
             .OrderBy(s => unsourced.Any(u => _tools.InArea(u, s)) ? 0 : wanted.Any(w => _tools.InArea(w, s)) ? 1 : 2)
             .ThenBy(s => _act.DistanceTo(s))
@@ -321,7 +450,7 @@ public sealed class GatherRun
         _spotInArea = wanted.Any(w => _tools.InArea(w, spot.Value));
         _navTries = 0;
         _nav.MoveCloseTo(spot.Value, 10f);
-        Enter(Phase.Travel, now);
+        Depart(now);
         // [REPLACED: one message for both kinds of walk]
         // return StepResult.Running("looking for gathering nodes");
         return StepResult.Running(_spotInArea ? "heading to where what's wanted grows" : "looking for gathering nodes");
@@ -366,8 +495,12 @@ public sealed class GatherRun
 
             if (_act.DistanceTo(_node.Position) <= InteractRange && !_nav.IsMoving)
             {
+                if (_act.AnimationLocked)
+                    return StepResult.Running($"gathering {_nodeName}"); // wait out a sprint's lock, or the click is dropped
                 _before = Snapshot();
                 _nodeUsed[_node.Position] = now;
+                _sawGather = false;
+                _interacts++;
                 _act.Interact(_node);
                 Enter(Phase.Collect, now);
                 return StepResult.Running($"gathering {_nodeName}");
@@ -389,6 +522,28 @@ public sealed class GatherRun
         // Path finished short of the target, or never started: retry a couple of times, then give up on this target.
         if (!_nav.IsMoving && now - _phaseStart > TimeSpan.FromSeconds(3))
         {
+            // No ground gained since this walk began: wedged (see StuckRadius). Go round, then try the same target.
+            if (_act.PlayerPosition is { } here && Vector3.Distance(here, _travelStart) < StuckRadius)
+            {
+                var target = _node?.Position ?? _spot!.Value;
+                if (_escapes < MaxEscapes)
+                {
+                    _escapes++;
+                    StartEscape(here, target, now);
+                    return StepResult.Running("stuck — going round what's in the way");
+                }
+
+                // Couldn't get away: leave this target for now, without blaming its node type.
+                if (_node != null)
+                    _nodeUsed[_node.Position] = now;
+                if (_spot is { } blocked)
+                    _spotChecked[blocked] = now;
+                if (++_stuckTargets >= StuckTargetLimit)
+                    return StepResult.Failed($"stuck at <{here.X:0}, {here.Y:0}, {here.Z:0}> — couldn't walk away from there");
+                Enter(Phase.Pick, now);
+                return StepResult.Running("couldn't get round it, picking another");
+            }
+
             if (++_navTries > 3)
             {
                 if (_node != null)
@@ -410,9 +565,72 @@ public sealed class GatherRun
         return StepResult.Running(_node != null ? $"going to {_nodeName}" : "looking for gathering nodes");
     }
 
+    /// <summary>Set off for the target just chosen: remember where from, so a walk that gains no ground can be told apart.</summary>
+    private void Depart(DateTime now)
+    {
+        _travelStart = _act.PlayerPosition ?? default;
+        _escapes = 0;
+        _interacts = 0;
+        Enter(Phase.Travel, now);
+    }
+
+    /// <summary>
+    /// Two short walks: back from the node she is wedged against (or straight back when none is near), then to its
+    /// side — the side nearer the target first, the other on the next attempt.
+    /// </summary>
+    private void StartEscape(Vector3 here, Vector3 target, DateTime now)
+    {
+        static Vector3 Flat(Vector3 v)
+        {
+            v.Y = 0;
+            return v.LengthSquared() < 0.01f ? Vector3.UnitX : Vector3.Normalize(v);
+        }
+
+        var to = Flat(target - here);
+        var block = _nodeUsed.Keys.Where(p => Vector3.Distance(p, here) < BlockRange).OrderBy(p => Vector3.Distance(p, here)).Cast<Vector3?>().FirstOrDefault();
+        var centre = block ?? here;
+        var away = block is { } b ? Flat(here - b) : -to;
+        var side = new Vector3(-away.Z, 0, away.X);
+        if (Vector3.Dot(side, to) < 0)
+            side = -side;
+        if (_escapes % 2 == 0) // second attempt: the other side
+            side = -side;
+
+        _escapeLegs.Clear();
+        foreach (var leg in new[] { centre + away * EscapeDistance, centre + side * EscapeDistance })
+            _escapeLegs.Enqueue(new Vector3(leg.X, here.Y, leg.Z));
+
+        _nav.MoveCloseTo(_escapeLegs.Dequeue(), 1f);
+        Enter(Phase.Escape, now);
+    }
+
+    private StepResult Escape(DateTime now)
+    {
+        var elapsed = now - _phaseStart;
+        if (elapsed < TimeSpan.FromSeconds(1) || (_nav.IsMoving && elapsed < TimeSpan.FromSeconds(6)))
+            return StepResult.Running("going round what's in the way");
+
+        if (_escapeLegs.Count > 0)
+        {
+            _nav.MoveCloseTo(_escapeLegs.Dequeue(), 1f);
+            _phaseStart = now;
+            return StepResult.Running("going round what's in the way");
+        }
+
+        // Round it (or as far as that got): on to the same target, measured from here.
+        var dest = _node?.Position ?? _spot!.Value;
+        _travelStart = _act.PlayerPosition ?? _travelStart;
+        _navTries = 0;
+        _nav.MoveCloseTo(dest, _node != null ? InteractRange - 1f : 10f);
+        Enter(Phase.Travel, now);
+        return StepResult.Running(_node != null ? $"going to {_nodeName}" : "looking for gathering nodes");
+    }
+
     private StepResult Collect(DateTime now)
     {
         var elapsed = now - _phaseStart;
+        if (_act.Busy)
+            _sawGather = true;
         if (elapsed < TimeSpan.FromSeconds(1) || (_act.Busy && elapsed < TimeSpan.FromSeconds(15)))
             return StepResult.Running($"gathering {_nodeName}");
 
@@ -420,13 +638,36 @@ public sealed class GatherRun
         var gained = after.Where(kv => kv.Value > _before.GetValueOrDefault(kv.Key))
             .ToDictionary(kv => kv.Key, kv => kv.Value - _before.GetValueOrDefault(kv.Key));
 
+        // Nothing gained and no gather was ever under way: the interaction didn't take (see MaxInteracts).
+        if (gained.Count == 0 && !_sawGather && elapsed >= TimeSpan.FromSeconds(2.5))
+        {
+            if (_interacts < MaxInteracts && _node is { IsTargetable: true })
+            {
+                Enter(Phase.Travel, now); // back in range and standing still, Travel interacts again
+                return StepResult.Running($"{_nodeName} didn't respond, trying again");
+            }
+
+            _noResponse[_nodeName] = _noResponse.GetValueOrDefault(_nodeName) + 1;
+            if (_noResponse[_nodeName] >= NoResponseNodes)
+                _gaveNothing.Add(_nodeName);
+            Enter(Phase.Pick, now);
+            return StepResult.Running(_gaveNothing.Contains(_nodeName)
+                ? $"{_nodeName} keeps refusing (bag full?) — skipping it this run"
+                : $"{_nodeName} didn't respond — picking another");
+        }
+
         if (gained.Count == 0 && elapsed < TimeSpan.FromSeconds(6))
             return StepResult.Running($"gathering {_nodeName}");
 
         _book.Record(_nodeName, _tools.Signature(), gained);
         if (gained.Count > 0)
         {
-            _lastProgress = now;
+            // [REPLACED: every gather counted as progress — a filler node, gathered only so the wanted ones respawn,
+            // must not keep a stuck run alive]
+            // _lastProgress = now;
+            if (!_filler)
+                _lastProgress = now;
+            _stuckTargets = 0;
             Learned?.Invoke();
         }
         else

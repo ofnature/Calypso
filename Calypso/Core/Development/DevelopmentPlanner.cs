@@ -30,6 +30,15 @@ public enum DevelopmentKind
 
     /// <summary>Build a landmark on a free landmark place.</summary>
     Landmark,
+
+    /// <summary>Expand the cropland or the pasture to its next level at its mammet (cowries, about 2 hours).</summary>
+    Expand,
+
+    /// <summary>
+    /// Finish a workshop, granary or landmark whose construction time has run out: it stays "under construction" until
+    /// its logboard is interacted with (user 2026-11-28; Korha's second workshop and Windmill sat like that for 16 days).
+    /// </summary>
+    Complete,
 }
 
 public enum DevelopmentState
@@ -55,13 +64,20 @@ public sealed record DevelopmentTask(
     IReadOnlyList<(int PouchRow, int Amount)> Materials,
     IReadOnlyList<(int PouchRow, int Missing)> Missing)
 {
-    /// <summary>CraftTool: the MJIRecipe row. Construct/Upgrade: the MJIBuilding row (0 cabin, 1 workshop, 2 granary).</summary>
+    /// <summary>
+    /// CraftTool: the MJIRecipe row. Construct/Upgrade: the MJIBuilding row (0 cabin, 1 workshop, 2 granary).
+    /// Pathfinder: the development level it brings. Landmark: the MJILandmark row. Expand: 0 cropland, 1 pasture.
+    /// Complete: 1 workshop, 2 granary, 3 landmark.
+    /// </summary>
     public int Row { get; init; }
 
-    /// <summary>Construct/Upgrade: the tier being built (0 = tier I).</summary>
+    /// <summary>Construct/Upgrade: the tier being built (0 = tier I). Expand: the level it reaches.</summary>
     public int Tier { get; init; }
 
-    /// <summary>Upgrade: which workshop/granary slot (index into the snapshot's list).</summary>
+    /// <summary>
+    /// Upgrade: which workshop/granary slot (index into the snapshot's list). Expand: 1 = the work is done and only
+    /// has to be completed at the mammet (nothing more to pay). Complete: the workshop/granary slot, or the landmark place.
+    /// </summary>
     public int Slot { get; init; }
 }
 
@@ -94,6 +110,12 @@ public enum ToolPurpose
 public sealed record ToolRecipe(int Recipe, string Name, int KeyItemRow, bool Unlocked, bool Held, bool Automatable, ToolPurpose Purpose,
     IReadOnlyList<(int PouchRow, int Amount)> Materials);
 
+/// <summary>
+/// A cropland (Kind 0) or pasture (Kind 1) level and what expanding to it costs in seafarer's cowries
+/// (MJIFarmPastureRank RankData[level].Unknown1: 1,000 for level II — as probes 14/15 were asked — and 1,500 for III).
+/// </summary>
+public sealed record ExpansionTier(int Kind, int Level, string Name, int Cowries);
+
 /// <summary>The character's island as the planner needs it.</summary>
 public sealed record DevelopmentInput(
     int Rank,
@@ -104,7 +126,12 @@ public sealed record DevelopmentInput(
     IReadOnlyList<byte> LandmarkIds,
     int FreeFacilityPlaces,
     int FreeLandmarkPlaces,
-    Func<int, int> PouchCount);
+    Func<int, int> PouchCount,
+    BuildingState Farm = default,
+    BuildingState Pasture = default,
+    int Cowries = int.MaxValue,
+    IReadOnlyList<bool>? LandmarkUnderConstruction = null,
+    IReadOnlyList<byte>? LandmarkHours = null);
 
 public static class DevelopmentPlanner
 {
@@ -117,9 +144,26 @@ public static class DevelopmentPlanner
         IReadOnlyList<BuildingTier> tiers,
         IReadOnlyList<LandmarkInfo> landmarks,
         IReadOnlyList<PathfinderStep> pathfinders,
-        IReadOnlyList<ToolRecipe> tools)
+        IReadOnlyList<ToolRecipe> tools,
+        IReadOnlyList<ExpansionTier>? expansions = null)
     {
         var plan = new List<DevelopmentTask>();
+
+        // 0. Finish what is built: no hours left but still under construction = waiting for its logboard.
+        for (var i = 0; i < s.Workshops.Count; i++)
+            AddComplete(plan, tiers, 1, i, s.Workshops[i]);
+        for (var i = 0; i < s.Granaries.Count; i++)
+            AddComplete(plan, tiers, 2, i, s.Granaries[i]);
+        for (var place = 0; place < s.LandmarkIds.Count; place++)
+        {
+            if (s.LandmarkIds[place] != 0 && s.LandmarkUnderConstruction != null && place < s.LandmarkUnderConstruction.Count && s.LandmarkUnderConstruction[place]
+                && (s.LandmarkHours == null || place >= s.LandmarkHours.Count || s.LandmarkHours[place] == 0))
+            {
+                var id = s.LandmarkIds[place];
+                plan.Add(new DevelopmentTask(DevelopmentKind.Complete, landmarks.FirstOrDefault(l => l.Row == id)?.Name ?? $"landmark {id}", DevelopmentState.Ready,
+                    "built — complete it at its logboard", Array.Empty<(int, int)>(), Array.Empty<(int, int)>()) { Row = 3, Slot = place });
+            }
+        }
 
         // Materials are counted cumulatively: two tasks needing 20 limestone with 20 on hand aren't both ready.
         var reserved = new Dictionary<int, int>();
@@ -177,22 +221,88 @@ public static class DevelopmentPlanner
         // 4. The next pathfinder: builder's tools (crafted in step 1) + cowries.
         if (nextPathfinder != null)
         {
-            plan.Add(nextPathfinder.Rank > s.Rank
+            // [REPLACED: by hand until probe 13 recorded the visit (Korha 2026-11-12, Mk. II: talk, confirm "Spend 500
+            // seafarer's cowries to clear the land?", skip the cutscene). The visit needs its builder's tools held; the
+            // cowrie price is in no sheet, so a visit the purse can't pay simply fails and is retried another day]
+            // plan.Add(nextPathfinder.Rank > s.Rank
+            //     ? new DevelopmentTask(DevelopmentKind.Pathfinder, nextPathfinder.NpcName, DevelopmentState.Waiting, $"needs rank {nextPathfinder.Rank}",
+            //         Array.Empty<(int, int)>(), Array.Empty<(int, int)>())
+            //     : Task(DevelopmentKind.Pathfinder, nextPathfinder.NpcName, Array.Empty<(int, int)>(), s, reserved,
+            //         "hand over the builder's tools and cowries — not recorded yet"));
+            var kit = nextPathfinder.ToolsKeyItem > 0 ? tools.FirstOrDefault(t => t.KeyItemRow == nextPathfinder.ToolsKeyItem) : null;
+            var visit = nextPathfinder.Rank > s.Rank
                 ? new DevelopmentTask(DevelopmentKind.Pathfinder, nextPathfinder.NpcName, DevelopmentState.Waiting, $"needs rank {nextPathfinder.Rank}",
                     Array.Empty<(int, int)>(), Array.Empty<(int, int)>())
-                : Task(DevelopmentKind.Pathfinder, nextPathfinder.NpcName, Array.Empty<(int, int)>(), s, reserved,
-                    "hand over the builder's tools and cowries — not recorded yet"));
+                : kit is { Held: false }
+                    ? new DevelopmentTask(DevelopmentKind.Pathfinder, nextPathfinder.NpcName, DevelopmentState.Waiting, $"needs the {kit.Name}",
+                        Array.Empty<(int, int)>(), Array.Empty<(int, int)>())
+                    : Task(DevelopmentKind.Pathfinder, nextPathfinder.NpcName, Array.Empty<(int, int)>(), s, reserved, null);
+            plan.Add(visit with { Row = nextPathfinder.Level });
+        }
+
+        // 4b. Cropland and pasture: the next level, bought with cowries at their mammets (probes 14/15, Korha
+        //     2026-11-12: 1,000 seafarer's cowries each for level II, about 2 hours, the place stays usable). What opens
+        //     an expansion is not in the sheet: Korha's were offered at development level 2, so level N is assumed to
+        //     need development level N (UNVERIFIED). The mammet's menu is the real gate — Calypso only asks when it
+        //     offers the expansion.
+        var cowries = s.Cowries;
+        foreach (var (kind, state) in new[] { (0, s.Farm), (1, s.Pasture) })
+        {
+            var next = state.Level > 0 ? expansions?.FirstOrDefault(e => e.Kind == kind && e.Level == state.Level + 1) : null;
+            if (next == null)
+                continue;
+
+            // The work doesn't finish by itself: with no hours left the place stays under construction until the mammet
+            // is asked to "Complete expansion of the …" (probe 17, Korha 2026-11-28: same menu entry, a cutscene, then
+            // the level goes up). That costs nothing.
+            if (state is { UnderConstruction: true, HoursToCompletion: 0 })
+            {
+                plan.Add(new DevelopmentTask(DevelopmentKind.Expand, next.Name, DevelopmentState.Ready, "built — complete it at its mammet",
+                    Array.Empty<(int, int)>(), Array.Empty<(int, int)>()) { Row = kind, Tier = next.Level, Slot = 1 });
+                continue;
+            }
+
+            // [REPLACED: an expansion with no hours left read "under construction" forever — see above]
+            // string? wait = state.UnderConstruction ? (state.HoursToCompletion > 0 ? $"under construction ({state.HoursToCompletion} h left)" : "under construction")
+            string? wait = state.UnderConstruction ? $"under construction ({state.HoursToCompletion} h left)"
+                : next.Level > s.DevelopmentLevel ? $"needs development level {next.Level}"
+                : next.Cowries > cowries ? $"needs {next.Cowries:N0} seafarer's cowries"
+                : null;
+            if (wait == null)
+                cowries -= next.Cowries;
+            plan.Add(new DevelopmentTask(DevelopmentKind.Expand, next.Name, wait == null ? DevelopmentState.Ready : DevelopmentState.Waiting,
+                wait ?? $"costs {next.Cowries:N0} seafarer's cowries", Array.Empty<(int, int)>(), Array.Empty<(int, int)>()) { Row = kind, Tier = next.Level });
         }
 
         // 5. Landmarks on free landmark places: every landmark open at this development level and rank is a choice.
         var built = s.LandmarkIds.Where(id => id != 0).Select(id => (int)id).ToHashSet();
         if (s.FreeLandmarkPlaces > 0)
         {
-            foreach (var l in landmarks.Where(l => !built.Contains(l.Row) && l.UnlockLink == 0 && l.DevelopmentLevel <= s.DevelopmentLevel && l.Rank <= s.Rank))
-                plan.Add(Task(DevelopmentKind.Landmark, l.Name, l.Materials, s, null, "choose and build a landmark — not recorded yet") with { Row = l.Row });
+            // [REPLACED: every open landmark was a by-hand choice. Probe 16 (Korha 2026-11-12, Quixotic Windmill at
+            // Landmark I) recorded the construction: Calypso builds the first open one in sheet order — the one Korha
+            // picked — and lists the others as the alternatives it passed over]
+            // foreach (var l in landmarks.Where(l => !built.Contains(l.Row) && l.UnlockLink == 0 && l.DevelopmentLevel <= s.DevelopmentLevel && l.Rank <= s.Rank))
+            //     plan.Add(Task(DevelopmentKind.Landmark, l.Name, l.Materials, s, null, "choose and build a landmark — not recorded yet") with { Row = l.Row });
+            var open = landmarks.Where(l => !built.Contains(l.Row) && l.UnlockLink == 0 && l.DevelopmentLevel <= s.DevelopmentLevel && l.Rank <= s.Rank).ToList();
+            for (var i = 0; i < open.Count; i++)
+            {
+                plan.Add((i == 0
+                    ? Task(DevelopmentKind.Landmark, open[i].Name, open[i].Materials, s, reserved, null)
+                    : new DevelopmentTask(DevelopmentKind.Landmark, open[i].Name, DevelopmentState.Waiting, $"another choice — {open[0].Name} comes first",
+                        open[i].Materials, Array.Empty<(int, int)>())) with { Row = open[i].Row });
+            }
         }
 
         return plan;
+    }
+
+    private static void AddComplete(List<DevelopmentTask> plan, IReadOnlyList<BuildingTier> tiers, int building, int slot, BuildingState state)
+    {
+        if (!state.IsBuilt || !state.UnderConstruction || state.HoursToCompletion > 0)
+            return;
+        var name = tiers.FirstOrDefault(t => t.Building == building && t.Tier == state.Level - 1)?.Name ?? (building == 1 ? "workshop" : "granary");
+        plan.Add(new DevelopmentTask(DevelopmentKind.Complete, name, DevelopmentState.Ready, "built — complete it at its logboard",
+            Array.Empty<(int, int)>(), Array.Empty<(int, int)>()) { Row = building, Slot = slot, Tier = state.PlaceId });
     }
 
     private static void AddUpgrade(List<DevelopmentTask> plan, DevelopmentInput s, Dictionary<int, int> reserved, IReadOnlyList<BuildingTier> tiers, int building, int slot,
@@ -211,7 +321,10 @@ public static class DevelopmentPlanner
         else if (next.Rank > s.Rank)
             task = new DevelopmentTask(DevelopmentKind.Upgrade, next.Name, DevelopmentState.Waiting, $"needs rank {next.Rank}", next.Materials, Array.Empty<(int, int)>());
         else
-            task = Task(DevelopmentKind.Upgrade, next.Name, next.Materials, s, reserved, "upgrading isn't recorded yet");
+            // [REPLACED: every upgrade was by hand — the cabin's is recorded now (probe 12, Korha 2026-11-12: the same
+            // logboard clicks as a construction); a workshop's or granary's still isn't]
+            // task = Task(DevelopmentKind.Upgrade, next.Name, next.Materials, s, reserved, "upgrading isn't recorded yet");
+            task = Task(DevelopmentKind.Upgrade, next.Name, next.Materials, s, reserved, building == 0 ? null : "upgrading isn't recorded yet");
 
         plan.Add(task with { Row = building, Tier = level, Slot = slot });
     }

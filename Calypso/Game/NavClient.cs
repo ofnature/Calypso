@@ -87,6 +87,15 @@ public sealed class NavClient
         }
     }
 
+    /// <summary>
+    /// Ask Ariadne to keep every walking route it plans off these circles (flat x, y, z, radius each, at most 64) for
+    /// the next <paramref name="seconds"/> — <c>Ariadne.Avoid.Circles</c>, a lease per owner; an empty set or 0 seconds
+    /// releases it. It bends a route where there is room and never refuses one (Ariadne/docs/consumer-ipc.md).
+    /// False when Ariadne isn't the provider (vnavmesh has no such gate) or the hold is not in force.
+    /// </summary>
+    public bool AvoidCircles(string owner, float[] circles, int seconds) =>
+        Loaded("Ariadne") && Try(() => _pi.GetIpcSubscriber<string, float[], int, bool>("Ariadne.Avoid.Circles").InvokeFunc(owner, circles, seconds));
+
     private bool Loaded(string internalName) =>
         _pi.InstalledPlugins.Any(p => p.IsLoaded && (p.InternalName.Equals(internalName, StringComparison.OrdinalIgnoreCase)
                                                     || p.Name.Equals(internalName, StringComparison.OrdinalIgnoreCase)));
