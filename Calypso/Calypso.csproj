@@ -3,7 +3,7 @@
   <PropertyGroup>
     <AssemblyName>Calypso</AssemblyName>
     <RootNamespace>Calypso</RootNamespace>
-    <Version>0.0.1</Version>
+    <Version>0.0.2</Version>
     <DalamudLibPath>$(AppData)\XIVLauncher\addon\Hooks\dev\</DalamudLibPath>
 
     <!--
